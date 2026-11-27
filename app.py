@@ -11,6 +11,7 @@ import pypdf
 import docx
 from fpdf import FPDF
 import openpyxl
+from PIL import Image, ImageEnhance, ImageFilter
 
 # --- 1. KONFIGURASI HALAMAN ---
 PAGE_ICON = "hardy-profile.png" if os.path.exists("hardy-profile.png") else "✨"
@@ -109,7 +110,6 @@ st.markdown("""
     [data-testid="stBottom"] [data-testid="stPopover"] button:hover {
         background-color: rgba(139, 92, 246, 0.2) !important;
     }
-    /* Sembunyikan panah kecil pada tombol popover + */
     [data-testid="stBottom"] [data-testid="stPopover"] button svg {
         display: none !important;
     }
@@ -155,7 +155,7 @@ st.markdown("""
 </style>
 """, unsafe_allow_html=True)
 
-# --- 3. FUNGSI BANTUAN: BACA FILE, GENERATE GAMBAR & GENERATE DOKUMEN ---
+# --- 3. FUNGSI BANTUAN: BACA FILE, GENERATE & EDIT GAMBAR, BUAT DOKUMEN ---
 def extract_document_text(uploaded_file):
     file_ext = uploaded_file.name.split(".")[-1].lower()
     text = ""
@@ -179,13 +179,72 @@ def encode_uploaded_image(uploaded_file):
     mime_type = uploaded_file.type or "image/jpeg"
     return f"data:{mime_type};base64,{b64_str}"
 
+def upload_temp_image_for_ai(image_bytes, filename="image.jpg"):
+    """Unggah gambar sementara ke host publik gratis agar bisa dibaca oleh model Image-to-Image."""
+    # Kompres/resize ringan agar proses upload dan edit AI cepat
+    img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+    img.thumbnail((1024, 1024))
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=88)
+    compressed_bytes = buf.getvalue()
+
+    # Coba tmpfiles.org (otomatis terhapus dalam 60 menit)
+    try:
+        res = requests.post(
+            "https://tmpfiles.org/api/v1/upload",
+            files={"file": (filename, compressed_bytes, "image/jpeg")},
+            timeout=20
+        )
+        if res.status_code == 200:
+            raw_url = res.json()["data"]["url"]
+            # Ubah menjadi direct download URL
+            return raw_url.replace("tmpfiles.org/", "tmpfiles.org/dl/")
+    except Exception:
+        pass
+
+    # Fallback ke catbox.moe
+    res = requests.post(
+        "https://catbox.moe/user/api.php",
+        data={"reqtype": "fileupload"},
+        files={"fileToUpload": (filename, compressed_bytes, "image/jpeg")},
+        timeout=20
+    )
+    res.raise_for_status()
+    return res.text.strip()
+
 def generate_ai_image(prompt_en):
-    """Menghasilkan gambar HD dari prompt bahasa Inggris via Pollinations API."""
+    """Generate gambar baru dari teks (Gratis via Pollinations Flux)."""
     encoded_prompt = urllib.parse.quote(prompt_en)
-    url = f"https://image.pollinations.ai/prompt/{encoded_prompt}?width=1024&height=1024&nologo=true&seed={os.urandom(2).hex()}"
-    resp = requests.get(url, timeout=45)
+    seed = int.from_bytes(os.urandom(2), "big")
+    url = f"https://image.pollinations.ai/prompt/{encoded_prompt}?model=flux&width=1024&height=1024&nologo=true&seed={seed}"
+    resp = requests.get(url, timeout=60)
     resp.raise_for_status()
     return resp.content
+
+def edit_ai_image(image_bytes, edit_prompt_en):
+    """Edit foto menggunakan model Flux Kontext (Gratis Image-to-Image)."""
+    public_img_url = upload_temp_image_for_ai(image_bytes)
+    encoded_prompt = urllib.parse.quote(edit_prompt_en)
+    encoded_img = urllib.parse.quote(public_img_url, safe="")
+    seed = int.from_bytes(os.urandom(2), "big")
+    url = (
+        f"https://image.pollinations.ai/prompt/{encoded_prompt}"
+        f"?model=kontext&image={encoded_img}&nologo=true&seed={seed}"
+    )
+    resp = requests.get(url, timeout=75)
+    resp.raise_for_status()
+    return resp.content
+
+def quick_enhance_local(image_bytes):
+    """Percantik foto secara instan (pencahayaan, warna, ketajaman) tanpa antrean AI."""
+    img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+    img = ImageEnhance.Color(img).enhance(1.18)
+    img = ImageEnhance.Contrast(img).enhance(1.12)
+    img = ImageEnhance.Brightness(img).enhance(1.06)
+    img = img.filter(ImageFilter.SHARPEN)
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
 
 def create_docx_bytes(title, content):
     doc = docx.Document()
@@ -212,7 +271,6 @@ def create_pdf_bytes(title, content):
     pdf = FPDF()
     pdf.add_page()
     pdf.set_auto_page_break(auto=True, margin=15)
-    # Sanitasi karakter non-latin1 agar FPDF default tidak error
     safe_title = title.encode("latin-1", "replace").decode("latin-1")
     safe_content = content.replace("**", "").encode("latin-1", "replace").decode("latin-1")
 
@@ -224,11 +282,11 @@ def create_pdf_bytes(title, content):
         pdf.multi_cell(0, 7, line)
     return bytes(pdf.output())
 
-def create_xlsx_bytes(sheet_title, csv_or_json_rows):
+def create_xlsx_bytes(sheet_title, rows):
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = sheet_title[:30]
-    for row in csv_or_json_rows:
+    for row in rows:
         ws.append(row)
     buf = io.BytesIO()
     wb.save(buf)
@@ -250,7 +308,7 @@ def get_available_groq_models(_api_key):
 if "messages" not in st.session_state:
     st.session_state.messages = []
 if "attach_mode" not in st.session_state:
-    st.session_state.attach_mode = None  # None | 'photo' | 'doc' | 'gen_image' | 'gen_doc'
+    st.session_state.attach_mode = None  # None | 'photo' | 'doc' | 'gen_image' | 'edit_image' | 'gen_doc'
 if "uploader_key" not in st.session_state:
     st.session_state.uploader_key = 0
 
@@ -293,13 +351,14 @@ with st.sidebar:
     selected_model = st.selectbox("Pilih Model AI:", options=available_models, label_visibility="collapsed")
 
     st.divider()
-    st.markdown("##### ✨ Kemampuan Cerdas")
+    st.markdown("##### ✨ Fitur Gratis Tanya Hardy")
     st.caption(
-        "Klik tombol **+** di sebelah kolom chat untuk:\n"
-        "- 🖼️ **Lampirkan Foto** (Analisis visual)\n"
-        "- 📄 **Lampirkan Dokumen** (Bedah PDF/DOCX/CSV)\n"
+        "Klik tombol **+** di kiri kolom chat:\n"
+        "- 🖼️ **Lampirkan Foto** (Analisis gambar)\n"
+        "- 📄 **Lampirkan Dokumen** (PDF, DOCX, CSV)\n"
         "- 🎨 **Buat Foto AI** (Text-to-Image)\n"
-        "- 📑 **Buat Dokumen** (Ekspor ke Word, PDF, Excel)"
+        "- 🪄 **Edit Foto AI** (Percantik, hapus objek, tambah teks)\n"
+        "- 📑 **Buat Dokumen** (Word, PDF, Excel)"
     )
 
 # --- 6. TAMPILAN HERO & RIWAYAT CHAT ---
@@ -325,7 +384,7 @@ if len(st.session_state.messages) == 0:
             unsafe_allow_html=True
         )
 
-    st.markdown('<div class="hero-sub">Asisten AI serba bisa: analisis file, buat gambar ilustrasi, hingga susun dokumen siap unduh.</div>', unsafe_allow_html=True)
+    st.markdown('<div class="hero-sub">Asisten AI serba bisa: analisis file, edit & buat foto AI, hingga susun dokumen siap unduh.</div>', unsafe_allow_html=True)
 
     col1, col2 = st.columns(2)
     with col1:
@@ -338,8 +397,8 @@ if len(st.session_state.messages) == 0:
             st.session_state.temp_prompt = "Buatkan dokumen Word proposal kegiatan lomba coding tingkat mahasiswa"
             st.rerun()
     with col2:
-        if st.button("💡 Jelaskan cara kerja Machine Learning", use_container_width=True):
-            st.session_state.temp_prompt = "Jelaskan cara kerja Machine Learning secara sederhana untuk pemula"
+        if st.button("🪄 Mau edit & percantik foto", use_container_width=True):
+            st.session_state.attach_mode = "edit_image"
             st.rerun()
         if st.button("📊 Buatkan tabel anggaran acara (Excel)", use_container_width=True):
             st.session_state.attach_mode = "gen_doc"
@@ -355,11 +414,11 @@ for idx, msg in enumerate(st.session_state.messages):
             st.image(msg["image_bytes"], width=320)
         st.markdown(msg["content"])
         if msg.get("gen_image_bytes"):
-            st.image(msg["gen_image_bytes"], caption=msg.get("gen_image_caption", "Hasil Generate AI"), use_container_width=True)
+            st.image(msg["gen_image_bytes"], caption=msg.get("gen_image_caption", "Hasil AI"), use_container_width=True)
             st.download_button(
                 label="⬇️ Unduh Gambar (PNG)",
                 data=msg["gen_image_bytes"],
-                file_name=f"tanya-hardy-image-{idx}.png",
+                file_name=f"tanya-hardy-{idx}.png",
                 mime="image/png",
                 key=f"dl_img_{idx}"
             )
@@ -372,12 +431,12 @@ for idx, msg in enumerate(st.session_state.messages):
                 key=f"dl_doc_{idx}"
             )
 
-# --- 7. AREA INPUT BAWAH DENGAN MENU PILIHAN (+) ALA CHATGPT ---
+# --- 7. AREA INPUT BAWAH DENGAN MENU PILIHAN (+) ---
 uploaded_file = None
 doc_format_choice = "DOCX (Word)"
+edit_engine_choice = "AI Kreatif (Hapus objek, ganti gaya, tambah teks)"
 
 with st._bottom:
-    # Panel dinamis jika user memilih mode dari tombol +
     if st.session_state.attach_mode == "photo":
         c_info, c_close = st.columns([0.9, 0.1])
         c_info.markdown('<div class="attachment-badge">🖼️ Mode Lampirkan Foto Aktif</div>', unsafe_allow_html=True)
@@ -409,6 +468,23 @@ with st._bottom:
             st.session_state.attach_mode = None
             st.rerun()
 
+    elif st.session_state.attach_mode == "edit_image":
+        c_info, c_engine, c_close = st.columns([0.48, 0.42, 0.1])
+        c_info.markdown('<div class="attachment-badge">🪄 Mode Edit Foto</div>', unsafe_allow_html=True)
+        edit_engine_choice = c_engine.selectbox(
+            "Mode Edit",
+            ["AI Kreatif (Hapus objek, ganti gaya, tambah teks)", "Percantik Cepat (Auto HD & Warna)"],
+            label_visibility="collapsed"
+        )
+        if c_close.button("✖", key="close_edit_img", help="Batal"):
+            st.session_state.attach_mode = None
+            st.rerun()
+        uploaded_file = st.file_uploader(
+            "Unggah foto yang ingin diedit (JPG, PNG, WEBP)",
+            type=["png", "jpg", "jpeg", "webp"],
+            key=f"edit_up_{st.session_state.uploader_key}"
+        )
+
     elif st.session_state.attach_mode == "gen_doc":
         c_info, c_fmt, c_close = st.columns([0.55, 0.35, 0.1])
         c_info.markdown('<div class="attachment-badge">📑 Mode Buat Dokumen</div>', unsafe_allow_html=True)
@@ -421,7 +497,6 @@ with st._bottom:
             st.session_state.attach_mode = None
             st.rerun()
 
-    # Baris input sejajar: Tombol + Popover di kiri, Kolom Chat di kanan
     col_plus, col_input = st.columns([0.09, 0.91], vertical_alignment="bottom")
 
     with col_plus:
@@ -438,6 +513,9 @@ with st._bottom:
             if st.button("🎨 Buat Foto (Generate Image)", use_container_width=True):
                 st.session_state.attach_mode = "gen_image"
                 st.rerun()
+            if st.button("🪄 Edit Foto (Percantik / Hapus / Teks)", use_container_width=True):
+                st.session_state.attach_mode = "edit_image"
+                st.rerun()
             if st.button("📑 Buat Dokumen (Word/PDF/Excel)", use_container_width=True):
                 st.session_state.attach_mode = "gen_doc"
                 st.rerun()
@@ -447,12 +525,12 @@ with st._bottom:
             "photo": "Tanyakan sesuatu tentang foto yang dilampirkan...",
             "doc": "Tanyakan atau minta ringkasan dari dokumen ini...",
             "gen_image": "Deskripsikan gambar yang ingin dibuat...",
+            "edit_image": "Contoh: percantik pencahayaan, hapus orang di belakang, tambah tulisan 'SALE'...",
             "gen_doc": "Tuliskan topik atau isi dokumen yang ingin dibuat...",
-            None: "Ketik pesan, atau klik + untuk lampirkan/buat file..."
+            None: "Ketik pesan, atau klik + untuk lampirkan/buat/edit file..."
         }
         prompt = st.chat_input(placeholders[st.session_state.attach_mode])
 
-# Tangani prompt dari tombol saran cepat
 if "temp_prompt" in st.session_state and st.session_state.temp_prompt:
     prompt = st.session_state.temp_prompt
     st.session_state.temp_prompt = None
@@ -461,6 +539,8 @@ if "temp_prompt" in st.session_state and st.session_state.temp_prompt:
 if prompt:
     if not api_key:
         st.error("⚠️ API Key belum disetel. Klik ikon garis tiga (☰) di pojok kiri atas untuk memasukkan Groq API Key.")
+    elif st.session_state.attach_mode == "edit_image" and not uploaded_file:
+        st.warning("⚠️ Silakan unggah foto terlebih dahulu pada kotak di atas sebelum mengirim instruksi edit.")
     else:
         attachment_name = uploaded_file.name if uploaded_file else None
         is_image_upload = uploaded_file and uploaded_file.type.startswith("image/")
@@ -485,7 +565,6 @@ if prompt:
         client = Groq(api_key=api_key)
         current_mode = st.session_state.attach_mode
 
-        # Deteksi otomatis niat user meskipun tidak klik menu +
         lower_p = prompt.lower()
         if not current_mode and not uploaded_file:
             if any(k in lower_p for k in ["buatkan gambar", "generate gambar", "buat gambar", "buatkan foto", "ilustrasi gambar"]):
@@ -501,9 +580,44 @@ if prompt:
             )
 
             try:
-                # === CABANG A: GENERATE FOTO AI ===
-                if current_mode == "gen_image":
-                    # Terjemahkan & perkaya prompt ke bahasa Inggris lewat Groq agar hasil gambar akurat
+                # === CABANG A: EDIT FOTO AI (IMAGE-TO-IMAGE / AUTO ENHANCE) ===
+                if current_mode == "edit_image" and image_bytes:
+                    if "Percantik Cepat" in edit_engine_choice:
+                        edited_bytes = quick_enhance_local(image_bytes)
+                        reply_text = "Foto berhasil dipercantik (peningkatan pencahayaan, kontras, warna, dan ketajaman) secara instan!"
+                    else:
+                        # Terjemahkan instruksi edit ke Bahasa Inggris yang jelas untuk model Flux Kontext
+                        trans_res = client.chat.completions.create(
+                            model=selected_model,
+                            messages=[
+                                {"role": "system", "content": "Translate the user's image editing instruction into a clear, concise English editing prompt for an image-to-image model (e.g., 'Remove the person in the background', 'Enhance lighting and make it look cinematic', 'Add bold glowing text saying HELLO at the top'). Output ONLY the English instruction."},
+                                {"role": "user", "content": prompt}
+                            ],
+                            max_tokens=100
+                        )
+                        en_edit_prompt = trans_res.choices[0].message.content.strip()
+                        response_container.markdown('<div class="thinking-status">🪄 <i>AI sedang mengedit fotomu, mohon tunggu sebentar...</i></div>', unsafe_allow_html=True)
+                        edited_bytes = edit_ai_image(image_bytes, en_edit_prompt)
+                        reply_text = f"Ini hasil editan fotomu berdasarkan instruksi:\n\n> *{prompt}*"
+
+                    response_container.markdown(reply_text)
+                    st.image(edited_bytes, use_container_width=True)
+                    st.download_button(
+                        label="⬇️ Unduh Foto Hasil Edit (PNG)",
+                        data=edited_bytes,
+                        file_name="tanya-hardy-edited.png",
+                        mime="image/png"
+                    )
+
+                    st.session_state.messages.append({
+                        "role": "assistant",
+                        "content": reply_text,
+                        "gen_image_bytes": edited_bytes,
+                        "gen_image_caption": f"Edited: {prompt}"
+                    })
+
+                # === CABANG B: GENERATE FOTO AI ===
+                elif current_mode == "gen_image":
                     enhance_res = client.chat.completions.create(
                         model=selected_model,
                         messages=[
@@ -533,7 +647,7 @@ if prompt:
                         "gen_image_caption": prompt
                     })
 
-                # === CABANG B: GENERATE DOKUMEN (DOCX / PDF / XLSX) ===
+                # === CABANG C: GENERATE DOKUMEN (DOCX / PDF / XLSX) ===
                 elif current_mode == "gen_doc":
                     is_excel = "XLSX" in doc_format_choice or "excel" in lower_p
                     is_pdf = "PDF" in doc_format_choice or "pdf" in lower_p
@@ -595,7 +709,7 @@ if prompt:
                         "gen_doc_mime": mime_type
                     })
 
-                # === CABANG C: CHAT NORMAL / ANALISIS FOTO / ANALISIS DOKUMEN ===
+                # === CABANG D: CHAT NORMAL / ANALISIS FOTO / ANALISIS DOKUMEN ===
                 else:
                     system_message = {
                         "role": "system",
