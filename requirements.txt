@@ -2,3 +2,6 @@ streamlit>=1.42.0
 groq
 pypdf
 python-docx
+fpdf2
+openpyxl
+requests
