@@ -1,5 +1,4 @@
 import base64
-import io
 import os
 import streamlit as st
 from groq import Groq
@@ -13,7 +12,7 @@ st.set_page_config(
     page_title="Tanya Hardy - AI Assistant",
     page_icon=PAGE_ICON,
     layout="centered",
-    initial_sidebar_state="collapsed"  # Default tertutup rapi dengan tombol hamburger
+    initial_sidebar_state="collapsed"
 )
 
 AVATAR_AI = "hardy-profile.png" if os.path.exists("hardy-profile.png") else "https://api.iconify.design/solar:ghost-bold-duotone.svg?color=%238b5cf6"
@@ -45,7 +44,7 @@ st.markdown("""
         transform: scale(1.05);
     }
 
-    /* Styling Sidebar ala Modern AI Web */
+    /* Styling Sidebar */
     [data-testid="stSidebar"] {
         border-right: 1px solid rgba(148, 163, 184, 0.15);
     }
@@ -127,7 +126,7 @@ st.markdown("""
 </style>
 """, unsafe_allow_html=True)
 
-# --- 3. FUNGSI EKSTRAKSI DOKUMEN & FOTO ---
+# --- 3. FUNGSI EKSTRAKSI DOKUMEN, FOTO & DAFTAR MODEL AKTIF ---
 def extract_document_text(uploaded_file):
     file_ext = uploaded_file.name.split(".")[-1].lower()
     text = ""
@@ -143,7 +142,6 @@ def extract_document_text(uploaded_file):
             text = uploaded_file.getvalue().decode("utf-8", errors="ignore")
     except Exception as e:
         return f"[Gagal membaca isi file: {str(e)}]"
-    # Batasi agar tidak melebihi batas token Groq
     return text.strip()[:12000]
 
 def encode_uploaded_image(uploaded_file):
@@ -151,6 +149,24 @@ def encode_uploaded_image(uploaded_file):
     b64_str = base64.b64encode(bytes_data).decode("utf-8")
     mime_type = uploaded_file.type or "image/jpeg"
     return f"data:{mime_type};base64,{b64_str}"
+
+@st.cache_data(ttl=300)
+def get_available_groq_models(_api_key):
+    """Mengambil langsung daftar model yang aktif di akun Groq agar tidak pernah error 404."""
+    try:
+        client = Groq(api_key=_api_key)
+        models = client.models.list().data
+        # Filter model khusus chat (hindari whisper/tts/guard)
+        excluded = ("whisper", "tts", "guard", "safeguard", "embed")
+        chat_models = [
+            m.id for m in models
+            if not any(ex in m.id.lower() for ex in excluded)
+        ]
+        # Prioritaskan model Llama / Qwen / GPT-OSS di urutan atas
+        chat_models.sort(key=lambda x: (0 if "llama" in x or "qwen" in x else 1, x))
+        return chat_models if chat_models else ["llama-3.1-8b-instant"]
+    except Exception:
+        return ["llama-3.1-8b-instant"]
 
 # --- 4. SIDEBAR MODERN ALA WEB AI ---
 api_key = None
@@ -161,7 +177,6 @@ except Exception:
     pass
 
 with st.sidebar:
-    # Kartu Profil Modern
     avatar_html = (
         f'<img src="data:image/png;base64,{img_data}" style="width:42px;height:42px;border-radius:50%;object-fit:cover;border:2px solid #8b5cf6;" />'
         if img_data else '<span style="font-size:1.8rem;">✨</span>'
@@ -176,38 +191,30 @@ with st.sidebar:
     </div>
     """, unsafe_allow_html=True)
 
-    # Tombol Obrolan Baru
     if st.button("➕  Obrolan Baru", use_container_width=True, type="primary"):
         st.session_state.messages = []
-        st.session_state.uploader_key = st.session_state.get("uploader_key", 0) + 1
         st.rerun()
 
     st.divider()
 
-    # Pengaturan Model & API Key
     st.markdown("##### 🧠 Model & Konfigurasi")
-    selected_model = st.selectbox(
-        "Pilih Model AI:",
-        options=[
-            "llama-3.3-70b-versatile",
-            "llama-3.1-8b-instant"
-        ],
-        format_func=lambda x: "Llama 3.3 70B (Cerdas & Detail)" if "70b" in x else "Llama 3.1 8B (Super Cepat)",
-        label_visibility="collapsed"
-    )
-
     if not api_key:
         api_key = st.text_input("Groq API Key:", type="password", placeholder="gsk_...")
         st.caption("[Dapatkan API Key Gratis di Groq Console →](https://console.groq.com/)")
 
+    available_models = get_available_groq_models(api_key) if api_key else ["llama-3.1-8b-instant"]
+    selected_model = st.selectbox(
+        "Pilih Model AI:",
+        options=available_models,
+        label_visibility="collapsed"
+    )
+
     st.divider()
-    st.caption("💡 **Tips:** Klik tombol **📎 Lampirkan File** di bawah kolom chat untuk mengirim gambar (JPG/PNG) atau dokumen (PDF, DOCX, TXT, CSV).")
+    st.caption("💡 **Tips:** Klik ikon klip **(📎)** langsung di dalam kolom chat untuk melampirkan foto atau dokumen (PDF, DOCX, TXT, CSV).")
 
 # --- 5. SESI & TAMPILAN UTAMA ---
 if "messages" not in st.session_state:
     st.session_state.messages = []
-if "uploader_key" not in st.session_state:
-    st.session_state.uploader_key = 0
 
 if len(st.session_state.messages) == 0:
     if img_data:
@@ -259,18 +266,23 @@ for msg in st.session_state.messages:
             st.image(msg["image_bytes"], width=280)
         st.markdown(msg["content"])
 
-# --- 6. LAMPIRAN FILE (POPOVER COMPACT ALA WEB AI) & INPUT CHAT ---
-with st.popover("📎 Lampirkan Foto / Dokumen"):
-    uploaded_file = st.file_uploader(
-        "Pilih file pendukung (Gambar atau Dokumen)",
-        type=["png", "jpg", "jpeg", "webp", "pdf", "docx", "txt", "csv"],
-        key=f"file_uploader_{st.session_state.uploader_key}"
-    )
+# --- 6. INPUT CHAT DENGAN TOMBOL LAMPIRAN MENYATU (ALA CHATGPT / GEMINI) ---
+chat_submission = st.chat_input(
+    "Ketik pesan atau lampirkan file di sini...",
+    accept_file=True,
+    file_type=["png", "jpg", "jpeg", "webp", "pdf", "docx", "txt", "csv"]
+)
 
-if uploaded_file:
-    st.caption(f"📎 File siap dikirim: **{uploaded_file.name}**")
+prompt = None
+uploaded_file = None
 
-prompt = st.chat_input("Ketik pesan atau tanyakan isi file di sini...")
+if chat_submission:
+    prompt = chat_submission.text
+    if chat_submission.files:
+        uploaded_file = chat_submission.files[0]
+        # Jika pengguna melampirkan file tanpa mengetik teks, beri prompt otomatis
+        if not prompt or not prompt.strip():
+            prompt = "Tolong analisis dan jelaskan isi dari file yang saya lampirkan ini."
 
 if "temp_prompt" in st.session_state and st.session_state.temp_prompt:
     prompt = st.session_state.temp_prompt
@@ -286,7 +298,6 @@ if prompt:
         image_data_url = encode_uploaded_image(uploaded_file) if is_image else None
         doc_text = extract_document_text(uploaded_file) if (uploaded_file and not is_image) else None
 
-        # Simpan ke riwayat tampilan UI
         st.session_state.messages.append({
             "role": "user",
             "content": prompt,
@@ -313,14 +324,14 @@ if prompt:
             )
         }
 
-        # Susun riwayat pesan teks (4 pesan terakhir)
         history_messages = [system_message]
         for m in st.session_state.messages[-4:-1]:
             history_messages.append({"role": m["role"], "content": m["content"]})
 
-        # Susun payload pesan terbaru (mendukung Vision untuk foto & konteks teks untuk dokumen)
         if is_image and image_data_url:
-            active_model = "meta-llama/llama-4-scout-17b-16e-instruct"
+            # Cari model vision yang aktif di akun Groq, fallback ke model yang dipilih
+            vision_candidates = [m for m in available_models if "vision" in m.lower() or "scout" in m.lower() or "maverick" in m.lower()]
+            active_model = vision_candidates[0] if vision_candidates else selected_model
             current_user_msg = {
                 "role": "user",
                 "content": [
@@ -371,11 +382,6 @@ if prompt:
 
                 response_container.markdown(full_response)
                 st.session_state.messages.append({"role": "assistant", "content": full_response})
-
-                # Reset file uploader setelah pesan terkirim
-                if uploaded_file:
-                    st.session_state.uploader_key += 1
-                    st.rerun()
 
             except Exception as e:
                 response_container.empty()
