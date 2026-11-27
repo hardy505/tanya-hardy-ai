@@ -1,7 +1,10 @@
 import base64
+import io
 import os
 import streamlit as st
 from groq import Groq
+import pypdf
+import docx
 
 # --- 1. KONFIGURASI HALAMAN ---
 PAGE_ICON = "hardy-profile.png" if os.path.exists("hardy-profile.png") else "✨"
@@ -10,14 +13,13 @@ st.set_page_config(
     page_title="Tanya Hardy - AI Assistant",
     page_icon=PAGE_ICON,
     layout="centered",
-    initial_sidebar_state="expanded"
+    initial_sidebar_state="collapsed"  # Default tertutup rapi dengan tombol hamburger
 )
 
-# Avatar Profil
 AVATAR_AI = "hardy-profile.png" if os.path.exists("hardy-profile.png") else "https://api.iconify.design/solar:ghost-bold-duotone.svg?color=%238b5cf6"
 AVATAR_USER = "https://api.iconify.design/solar:user-circle-bold-duotone.svg?color=%233b82f6"
 
-# Fungsi pembaca gambar lokal ke Base64 HTML
+@st.cache_data
 def get_image_base64(path):
     if os.path.exists(path):
         with open(path, "rb") as img_file:
@@ -26,9 +28,65 @@ def get_image_base64(path):
 
 img_data = get_image_base64("hardy-profile.png")
 
-# --- 2. CSS & ANIMASI LOADING ---
+# --- 2. CSS MODERN ALA WEB AI & STYLING HAMBURGER/SIDEBAR ---
 st.markdown("""
 <style>
+    /* Percantik tombol hamburger bawaan Streamlit */
+    [data-testid="stSidebarCollapsedControl"] {
+        background-color: rgba(139, 92, 246, 0.12);
+        border: 1px solid rgba(139, 92, 246, 0.3);
+        border-radius: 10px;
+        padding: 4px;
+        margin: 8px;
+        transition: all 0.2s ease;
+    }
+    [data-testid="stSidebarCollapsedControl"]:hover {
+        background-color: rgba(139, 92, 246, 0.25);
+        transform: scale(1.05);
+    }
+
+    /* Styling Sidebar ala Modern AI Web */
+    [data-testid="stSidebar"] {
+        border-right: 1px solid rgba(148, 163, 184, 0.15);
+    }
+    .sidebar-brand {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        padding: 10px 12px;
+        background: linear-gradient(135deg, rgba(59, 130, 246, 0.12), rgba(139, 92, 246, 0.12));
+        border: 1px solid rgba(139, 92, 246, 0.25);
+        border-radius: 14px;
+        margin-bottom: 14px;
+    }
+    .sidebar-brand-title {
+        font-size: 1.15rem;
+        font-weight: 700;
+        background: linear-gradient(90deg, #3b82f6, #8b5cf6);
+        -webkit-background-clip: text;
+        -webkit-text-fill-color: transparent;
+        margin: 0;
+    }
+    .sidebar-brand-sub {
+        font-size: 0.78rem;
+        color: #64748b;
+        margin: 0;
+    }
+    .attachment-badge {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        background: rgba(139, 92, 246, 0.12);
+        border: 1px solid rgba(139, 92, 246, 0.3);
+        color: #8b5cf6;
+        padding: 4px 10px;
+        border-radius: 999px;
+        font-size: 0.8rem;
+        font-weight: 500;
+        margin-bottom: 8px;
+    }
+
+    /* Hero Section */
     .hero-container {
         display: flex;
         align-items: center;
@@ -49,8 +107,9 @@ st.markdown("""
         text-align: center;
         color: #64748b;
         font-size: 0.95rem;
-        margin-bottom: 2rem;
+        margin-bottom: 1.8rem;
     }
+
     @keyframes pulseText {
         0% { opacity: 0.4; }
         50% { opacity: 1; }
@@ -68,34 +127,88 @@ st.markdown("""
 </style>
 """, unsafe_allow_html=True)
 
-# --- 3. API KEY & SIDEBAR ---
+# --- 3. FUNGSI EKSTRAKSI DOKUMEN & FOTO ---
+def extract_document_text(uploaded_file):
+    file_ext = uploaded_file.name.split(".")[-1].lower()
+    text = ""
+    try:
+        if file_ext == "pdf":
+            reader = pypdf.PdfReader(uploaded_file)
+            for page in reader.pages:
+                text += (page.extract_text() or "") + "\n"
+        elif file_ext == "docx":
+            doc = docx.Document(uploaded_file)
+            text = "\n".join([para.text for para in doc.paragraphs])
+        elif file_ext in ["txt", "csv", "md", "py", "json"]:
+            text = uploaded_file.getvalue().decode("utf-8", errors="ignore")
+    except Exception as e:
+        return f"[Gagal membaca isi file: {str(e)}]"
+    # Batasi agar tidak melebihi batas token Groq
+    return text.strip()[:12000]
+
+def encode_uploaded_image(uploaded_file):
+    bytes_data = uploaded_file.getvalue()
+    b64_str = base64.b64encode(bytes_data).decode("utf-8")
+    mime_type = uploaded_file.type or "image/jpeg"
+    return f"data:{mime_type};base64,{b64_str}"
+
+# --- 4. SIDEBAR MODERN ALA WEB AI ---
 api_key = None
-if "GROQ_API_KEY" in st.secrets:
-    api_key = st.secrets["GROQ_API_KEY"]
-else:
-    with st.sidebar:
-        st.subheader("⚙️ Pengaturan")
-        api_key = st.text_input("Groq API Key:", type="password")
-        st.markdown("[Dapatkan API Key Gratis](https://console.groq.com/)")
+try:
+    if "GROQ_API_KEY" in st.secrets:
+        api_key = st.secrets["GROQ_API_KEY"]
+except Exception:
+    pass
 
 with st.sidebar:
-    if os.path.exists("hardy-profile.png"):
-        st.image("hardy-profile.png", width=80)
-    st.markdown("### **Tanya Hardy**")
-    st.caption("*Developed by Hardy • AI Assistant*")
-    st.markdown("""
-    Halo! Saya **Hardy**. Mau tanya sesuatu, cari referensi, atau sekadar bertukar pikiran? Yuk, mulai obrolannya!
-    """)
-    st.divider()
-    if st.button("💬 Obrolan Baru", use_container_width=True):
+    # Kartu Profil Modern
+    avatar_html = (
+        f'<img src="data:image/png;base64,{img_data}" style="width:42px;height:42px;border-radius:50%;object-fit:cover;border:2px solid #8b5cf6;" />'
+        if img_data else '<span style="font-size:1.8rem;">✨</span>'
+    )
+    st.markdown(f"""
+    <div class="sidebar-brand">
+        {avatar_html}
+        <div>
+            <p class="sidebar-brand-title">Tanya Hardy</p>
+            <p class="sidebar-brand-sub">AI Assistant • Developed by Hardy</p>
+        </div>
+    </div>
+    """, unsafe_allow_html=True)
+
+    # Tombol Obrolan Baru
+    if st.button("➕  Obrolan Baru", use_container_width=True, type="primary"):
         st.session_state.messages = []
+        st.session_state.uploader_key = st.session_state.get("uploader_key", 0) + 1
         st.rerun()
 
-# --- 4. SESI DAN RIWAYAT CHAT ---
+    st.divider()
+
+    # Pengaturan Model & API Key
+    st.markdown("##### 🧠 Model & Konfigurasi")
+    selected_model = st.selectbox(
+        "Pilih Model AI:",
+        options=[
+            "llama-3.3-70b-versatile",
+            "llama-3.1-8b-instant"
+        ],
+        format_func=lambda x: "Llama 3.3 70B (Cerdas & Detail)" if "70b" in x else "Llama 3.1 8B (Super Cepat)",
+        label_visibility="collapsed"
+    )
+
+    if not api_key:
+        api_key = st.text_input("Groq API Key:", type="password", placeholder="gsk_...")
+        st.caption("[Dapatkan API Key Gratis di Groq Console →](https://console.groq.com/)")
+
+    st.divider()
+    st.caption("💡 **Tips:** Klik tombol **📎 Lampirkan File** di bawah kolom chat untuk mengirim gambar (JPG/PNG) atau dokumen (PDF, DOCX, TXT, CSV).")
+
+# --- 5. SESI & TAMPILAN UTAMA ---
 if "messages" not in st.session_state:
     st.session_state.messages = []
+if "uploader_key" not in st.session_state:
+    st.session_state.uploader_key = 0
 
-# Tampilan awal jika belum ada riwayat chat
 if len(st.session_state.messages) == 0:
     if img_data:
         st.markdown(
@@ -118,7 +231,7 @@ if len(st.session_state.messages) == 0:
             unsafe_allow_html=True
         )
 
-    st.markdown('<div class="hero-sub">Tanyakan apa saja, dari konsep ilmu pengetahuan hingga pembuatan kode program.</div>', unsafe_allow_html=True)
+    st.markdown('<div class="hero-sub">Tanyakan apa saja, analisis foto, atau bedah isi dokumenmu secara instan.</div>', unsafe_allow_html=True)
 
     col1, col2 = st.columns(2)
     with col1:
@@ -136,14 +249,28 @@ if len(st.session_state.messages) == 0:
             st.session_state.temp_prompt = "Berikan strategi terbaik untuk melatih logika algoritma dan problem solving di programming"
             st.rerun()
 
-# Tampilkan seluruh riwayat pesan jika ada
+# Tampilkan riwayat chat
 for msg in st.session_state.messages:
     avatar = AVATAR_USER if msg["role"] == "user" else AVATAR_AI
     with st.chat_message(msg["role"], avatar=avatar):
+        if msg.get("attachment_name"):
+            st.markdown(f'<div class="attachment-badge">📎 {msg["attachment_name"]}</div>', unsafe_allow_html=True)
+        if msg.get("image_bytes"):
+            st.image(msg["image_bytes"], width=280)
         st.markdown(msg["content"])
 
-# --- 5. INPUT DAN PEMROSESAN PESAN ---
-prompt = st.chat_input("Ketik pesan atau pertanyaanmu di sini...")
+# --- 6. LAMPIRAN FILE (POPOVER COMPACT ALA WEB AI) & INPUT CHAT ---
+with st.popover("📎 Lampirkan Foto / Dokumen"):
+    uploaded_file = st.file_uploader(
+        "Pilih file pendukung (Gambar atau Dokumen)",
+        type=["png", "jpg", "jpeg", "webp", "pdf", "docx", "txt", "csv"],
+        key=f"file_uploader_{st.session_state.uploader_key}"
+    )
+
+if uploaded_file:
+    st.caption(f"📎 File siap dikirim: **{uploaded_file.name}**")
+
+prompt = st.chat_input("Ketik pesan atau tanyakan isi file di sini...")
 
 if "temp_prompt" in st.session_state and st.session_state.temp_prompt:
     prompt = st.session_state.temp_prompt
@@ -151,10 +278,27 @@ if "temp_prompt" in st.session_state and st.session_state.temp_prompt:
 
 if prompt:
     if not api_key:
-        st.error("API Key belum disetel. Masukkan API Key di sidebar atau pasang di Secrets Streamlit.")
+        st.error("⚠️ API Key belum disetel. Klik ikon garis tiga (☰) di pojok kiri atas untuk memasukkan Groq API Key.")
     else:
-        st.session_state.messages.append({"role": "user", "content": prompt})
+        attachment_name = uploaded_file.name if uploaded_file else None
+        is_image = uploaded_file and uploaded_file.type.startswith("image/")
+        image_bytes = uploaded_file.getvalue() if is_image else None
+        image_data_url = encode_uploaded_image(uploaded_file) if is_image else None
+        doc_text = extract_document_text(uploaded_file) if (uploaded_file and not is_image) else None
+
+        # Simpan ke riwayat tampilan UI
+        st.session_state.messages.append({
+            "role": "user",
+            "content": prompt,
+            "attachment_name": attachment_name,
+            "image_bytes": image_bytes
+        })
+
         with st.chat_message("user", avatar=AVATAR_USER):
+            if attachment_name:
+                st.markdown(f'<div class="attachment-badge">📎 {attachment_name}</div>', unsafe_allow_html=True)
+            if image_bytes:
+                st.image(image_bytes, width=280)
             st.markdown(prompt)
 
         client = Groq(api_key=api_key)
@@ -169,10 +313,34 @@ if prompt:
             )
         }
 
-        # Batasi riwayat chat ke 4 pesan terakhir agar hemat token
-        chat_history = [system_message] + [
-            {"role": m["role"], "content": m["content"]} for m in st.session_state.messages[-4:]
-        ]
+        # Susun riwayat pesan teks (4 pesan terakhir)
+        history_messages = [system_message]
+        for m in st.session_state.messages[-4:-1]:
+            history_messages.append({"role": m["role"], "content": m["content"]})
+
+        # Susun payload pesan terbaru (mendukung Vision untuk foto & konteks teks untuk dokumen)
+        if is_image and image_data_url:
+            active_model = "meta-llama/llama-4-scout-17b-16e-instruct"
+            current_user_msg = {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {"type": "image_url", "image_url": {"url": image_data_url}}
+                ]
+            }
+        elif doc_text:
+            active_model = selected_model
+            combined_prompt = (
+                f"Berikut adalah isi dari dokumen '{attachment_name}' yang dilampirkan pengguna:\n"
+                f"--- ISI DOKUMEN ---\n{doc_text}\n--- AKHIR DOKUMEN ---\n\n"
+                f"Pertanyaan/Instruksi pengguna: {prompt}"
+            )
+            current_user_msg = {"role": "user", "content": combined_prompt}
+        else:
+            active_model = selected_model
+            current_user_msg = {"role": "user", "content": prompt}
+
+        history_messages.append(current_user_msg)
 
         with st.chat_message("assistant", avatar=AVATAR_AI):
             response_container = st.empty()
@@ -182,20 +350,12 @@ if prompt:
             )
 
             try:
-                try:
-                    completion = client.chat.completions.create(
-                        model="qwen/qwen3.8-27b",
-                        messages=chat_history,
-                        max_tokens=800,  # Menjaga batas OTPM agar tidak kena error 429
-                        stream=True
-                    )
-                except Exception:
-                    completion = client.chat.completions.create(
-                        model="openai/gpt-oss-120b",
-                        messages=chat_history,
-                        max_tokens=800,
-                        stream=True
-                    )
+                completion = client.chat.completions.create(
+                    model=active_model,
+                    messages=history_messages,
+                    max_tokens=1024,
+                    stream=True
+                )
 
                 full_response = ""
                 first_chunk = True
@@ -211,6 +371,12 @@ if prompt:
 
                 response_container.markdown(full_response)
                 st.session_state.messages.append({"role": "assistant", "content": full_response})
+
+                # Reset file uploader setelah pesan terkirim
+                if uploaded_file:
+                    st.session_state.uploader_key += 1
+                    st.rerun()
+
             except Exception as e:
                 response_container.empty()
                 if "429" in str(e):
